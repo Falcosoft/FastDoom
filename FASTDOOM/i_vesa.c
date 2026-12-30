@@ -60,6 +60,11 @@ unsigned char vesaScaleY;
 unsigned char* vesaScaleStart;
 unsigned int vesaScanlineSize;
 
+#if defined(MODE_VBE2)
+static byte *vesaBankedScanline;
+static void I_FinishUpdateBankedPitch(void);
+#endif
+
 /*-----------------07-26-97 11:04am-----------------
  * Realmode Callback Structure!
  * --------------------------------------------------*/
@@ -765,6 +770,18 @@ void VBE2_InitGraphics(void)
         }
       }
     }
+
+    if (vesalinear == 0 &&
+        vesaScanlineSize > vesaWidth * ((vesabitsperpixel + 7) / 8))
+    {
+      unsigned int bytesPerPixel = (vesabitsperpixel + 7) / 8;
+      unsigned int scaleX = vesaScaleOutput ? vesaScaleX : 1;
+
+      if (bytesPerPixel != 1 || scaleX != 1)
+        vesaBankedScanline = Z_MallocUnowned(SCREENWIDTH * scaleX * bytesPerPixel, PU_STATIC);
+
+      finishfunc = I_FinishUpdateBankedPitch;
+    }
 #endif
 
 #if defined(MODE_VBE2_DIRECT)
@@ -991,6 +1008,117 @@ void I_ProcessPalette(byte *palette)
 void I_SetPalette(int numpalette)
 {
   setpalette(numpalette);
+}
+
+static void I_FinishUpdateBankedPitch(void)
+{
+  unsigned int bytesPerPixel = (vesabitsperpixel + 7) / 8;
+  unsigned int scaleX = vesaScaleOutput ? vesaScaleX : 1;
+  unsigned int scaleY = vesaScaleOutput ? vesaScaleY : 1;
+  unsigned int rowSize = SCREENWIDTH * scaleX * bytesPerPixel;
+  unsigned int rowOffset = ((vesaHeight - SCREENHEIGHT * scaleY) / 2) * vesaScanlineSize +
+                           ((vesaWidth - SCREENWIDTH * scaleX) / 2) * bytesPerPixel;
+  int currentBank = -1;
+  unsigned int x, y, repeat;
+
+  for (y = 0; y < SCREENHEIGHT; y++)
+  {
+    const byte *src = backbuffer + y * SCREENWIDTH;
+    const byte *row = src;
+
+    if (bytesPerPixel != 1 || scaleX != 1)
+    {
+      row = vesaBankedScanline;
+
+      switch (bytesPerPixel)
+      {
+      case 1:
+      {
+        byte *dst = vesaBankedScanline;
+
+        for (x = 0; x < SCREENWIDTH; x++)
+          for (repeat = 0; repeat < scaleX; repeat++)
+            *dst++ = src[x];
+        break;
+      }
+      case 2:
+      {
+        const unsigned short *palette = (const unsigned short *)ptrprocessedpalette;
+        unsigned short *dst = (unsigned short *)vesaBankedScanline;
+
+        for (x = 0; x < SCREENWIDTH; x++)
+        {
+          unsigned short color = palette[src[x]];
+
+          for (repeat = 0; repeat < scaleX; repeat++)
+            *dst++ = color;
+        }
+        break;
+      }
+      case 3:
+      {
+        byte *dst = vesaBankedScanline;
+
+        for (x = 0; x < SCREENWIDTH; x++)
+        {
+          const byte *color = ptrprocessedpalette + src[x] * 3;
+
+          for (repeat = 0; repeat < scaleX; repeat++)
+          {
+            *dst++ = color[0];
+            *dst++ = color[1];
+            *dst++ = color[2];
+          }
+        }
+        break;
+      }
+      case 4:
+      {
+        const unsigned int *palette = (const unsigned int *)ptrprocessedpalette;
+        unsigned int *dst = (unsigned int *)vesaBankedScanline;
+
+        for (x = 0; x < SCREENWIDTH; x++)
+        {
+          unsigned int color = palette[src[x]];
+
+          for (repeat = 0; repeat < scaleX; repeat++)
+            *dst++ = color;
+        }
+        break;
+      }
+      }
+    }
+
+    for (repeat = 0; repeat < scaleY; repeat++)
+    {
+      unsigned int remaining = rowSize;
+      unsigned int offset = rowOffset;
+      const byte *ptr = row;
+
+      while (remaining)
+      {
+        int bank = offset / 65536;
+        unsigned int bankOffset = offset % 65536;
+        unsigned int count = 65536 - bankOffset;
+
+        if (bank != currentBank)
+        {
+          VBE_SetBank(bank);
+          currentBank = bank;
+        }
+
+        if (count > remaining)
+          count = remaining;
+
+        memcpy((byte *)pcscreen + bankOffset, ptr, count);
+        ptr += count;
+        offset += count;
+        remaining -= count;
+      }
+
+      rowOffset += vesaScanlineSize;
+    }
+  }
 }
 
 void I_FinishUpdate8bppBanked(void)
